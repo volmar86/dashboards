@@ -30,6 +30,10 @@ HISTORY_START = date(2011, 1, 1)   # primo giorno disponibile su AGSI
 FLOW_START = date(2021, 1, 1)      # i flussi si tengono solo da qui in poi
 CHUNK_DAYS = 299                   # una pagina da 300 righe copre 299 giorni
 OVERLAP_DAYS = 10
+# Riscarica e sovrascrive gli ultimi N giorni anche se gia' presenti. Serve una
+# tantum per riportare a due decimali uno storico salvato con un decimale:
+# REFRESH_DAYS=6000 python fetch_history.py  (poi si torna al default 0).
+REFRESH_DAYS = int(os.environ.get('REFRESH_DAYS', '0'))
 RETRY_SLEEP = 65
 MAX_RETRIES = 5
 CALL_PAUSE = 2   # secondi tra una chiamata e l'altra, per non inondare l'API
@@ -161,7 +165,9 @@ def fetch_range(code, d_from, d_to, expect_rows=False):
             day = row.get('gasDayStart')
             if not day or day in out:
                 continue
-            rec = {'full': parse_num(row.get('full'), 1)}
+            # Due decimali: la variazione giornaliera invernale sta sotto il
+            # punto, quindi un solo decimale perde una parte del segnale.
+            rec = {'full': parse_num(row.get('full'), 2)}
             for f in FLOW_FIELDS:
                 rec[f] = parse_num(row.get(f), 1)
             out[day] = rec
@@ -331,7 +337,8 @@ def main():
 
         # 3) coda: dal piu' indietro fra livelli e flussi fino a oggi
         start = COUNTRY_START.get(code, HISTORY_START)
-        lv_tail = (date.fromisoformat(max(lv)) - timedelta(days=OVERLAP_DAYS)) if lv else start
+        back = max(OVERLAP_DAYS, REFRESH_DAYS)
+        lv_tail = (date.fromisoformat(max(lv)) - timedelta(days=back)) if lv else start
         cur = max(start, min(lv_tail, flow_tail))
         end = min(today, COUNTRY_END.get(code, today))
         if cur <= end:
