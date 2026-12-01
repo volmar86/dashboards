@@ -30,9 +30,13 @@ HISTORY_START = date(2011, 1, 1)   # primo giorno disponibile su AGSI
 FLOW_START = date(2021, 1, 1)      # i flussi si tengono solo da qui in poi
 CHUNK_DAYS = 299                   # una pagina da 300 righe copre 299 giorni
 OVERLAP_DAYS = 10
-# Riscarica e sovrascrive gli ultimi N giorni anche se gia' presenti. Serve una
-# tantum per riportare a due decimali uno storico salvato con un decimale:
-# REFRESH_DAYS=6000 python fetch_history.py  (poi si torna al default 0).
+# Decimali con cui si salva il riempimento %. Se history.json e' stato scritto
+# con meno decimali di questi, il primo run che lo legge riscarica tutto da capo
+# una volta sola e poi marca il file: non serve fare niente a mano.
+PRECISION = 2
+
+# Riscarica e sovrascrive gli ultimi N giorni anche se gia' presenti. Normalmente
+# non serve (ci pensa PRECISION); e' qui per forzare un riscarico a mano.
 REFRESH_DAYS = int(os.environ.get('REFRESH_DAYS', '0'))
 RETRY_SLEEP = 65
 MAX_RETRIES = 5
@@ -167,7 +171,7 @@ def fetch_range(code, d_from, d_to, expect_rows=False):
                 continue
             # Due decimali: la variazione giornaliera invernale sta sotto il
             # punto, quindi un solo decimale perde una parte del segnale.
-            rec = {'full': parse_num(row.get('full'), 2)}
+            rec = {'full': parse_num(row.get('full'), PRECISION)}
             for f in FLOW_FIELDS:
                 rec[f] = parse_num(row.get(f), 1)
             out[day] = rec
@@ -198,13 +202,15 @@ def _unpack(block, code, n_series):
 
 
 def load_existing():
-    """Legge history.json e ritorna (livelli, flussi).
+    """Legge history.json e ritorna (livelli, flussi, decimali_salvati).
 
     livelli: {codice: {data ISO: %}}
     flussi:  {codice: {data ISO: [withdrawal, injection, wCap, iCap]}}
+    decimali_salvati: i decimali con cui e' stato scritto il file. I file
+      scritti prima che esistesse il campo non ce l'hanno: valgono 1.
     """
     if not os.path.exists(OUT):
-        return {}, {}
+        return {}, {}, PRECISION
     with open(OUT, encoding='utf-8') as f:
         data = json.load(f)
     levels, flows = {}, {}
@@ -212,7 +218,7 @@ def load_existing():
         levels[code] = _unpack(data['countries'], code, 1)
     for code in data.get('flows', {}):
         flows[code] = _unpack(data['flows'], code, len(FLOW_FIELDS))
-    return levels, flows
+    return levels, flows, int(data.get('precision', 1))
 
 
 def _series(days, first, last, pick):
@@ -223,7 +229,7 @@ def _series(days, first, last, pick):
     return values
 
 
-def save(levels, flows):
+def save(levels, flows, precision):
     countries = {}
     for code, days in levels.items():
         if not days:
@@ -246,6 +252,7 @@ def save(levels, flows):
     payload = {
         'updated': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
         'units': {'full': '%', 'flows': 'GWh/d'},
+        'precision': precision,
         'countries': countries,
         'flows': flow_out,
     }
@@ -278,9 +285,17 @@ def main():
     if not KEY:
         sys.exit('AGSI_KEY mancante')
 
-    levels, flows = load_existing()
+    levels, flows, stored_prec = load_existing()
     today = date.today()
     complete = True
+
+    # Storico salvato con meno decimali di quelli attuali: lo si riscarica tutto
+    # una volta sola. Il file resta marcato con i decimali vecchi finche' il
+    # giro non e' finito, cosi' un run interrotto riprende l'aggiornamento.
+    upgrade = stored_prec < PRECISION
+    if upgrade:
+        print(f'storico a {stored_prec} decimali, lo riporto a {PRECISION}: '
+              f'riscarico tutto (una volta sola)', flush=True)
 
     for code in COUNTRIES:
         lv = levels.setdefault(code, {})
@@ -337,8 +352,11 @@ def main():
 
         # 3) coda: dal piu' indietro fra livelli e flussi fino a oggi
         start = COUNTRY_START.get(code, HISTORY_START)
-        back = max(OVERLAP_DAYS, REFRESH_DAYS)
-        lv_tail = (date.fromisoformat(max(lv)) - timedelta(days=back)) if lv else start
+        if upgrade:
+            lv_tail = start
+        else:
+            back = max(OVERLAP_DAYS, REFRESH_DAYS)
+            lv_tail = (date.fromisoformat(max(lv)) - timedelta(days=back)) if lv else start
         cur = max(start, min(lv_tail, flow_tail))
         end = min(today, COUNTRY_END.get(code, today))
         if cur <= end:
@@ -349,9 +367,16 @@ def main():
             print(f'{code}: serie chiusa, niente da aggiornare '
                   f'({len(lv)} giorni livelli)', flush=True)
 
-        save(levels, flows)   # salva dopo ogni paese
+        save(levels, flows, stored_prec)   # salva dopo ogni paese
         if time.time() > deadline:
             break
+    else:
+        # Giro completato su tutti i paesi: solo ora il file puo' dichiarare i
+        # decimali nuovi. Se il run e' morto prima, resta marcato col vecchio e
+        # il prossimo riprende il lavoro.
+        if upgrade and complete:
+            save(levels, flows, PRECISION)
+            print(f'storico riportato a {PRECISION} decimali.', flush=True)
 
     for code in COUNTRIES:
         lv, fl = levels.get(code) or {}, flows.get(code) or {}
